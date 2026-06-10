@@ -26,6 +26,24 @@ namespace DotsObserver.MVVM
             EnsureCapacity();
             _scopes[_count++] = scope;
         }
+        
+        public void EnableAll()
+        {
+            for (int i = 0; i < _count; i++)
+            {
+                if (_scopes[i] is IPresentationEntityScope scope)
+                    scope.Enable();
+            }
+        }
+
+        public void DisableAll()
+        {
+            for (int i = 0; i < _count; i++)
+            {
+                if (_scopes[i] is IPresentationEntityScope scope)
+                    scope.Disable();
+            }
+        }
 
         public void Dispose()
         {

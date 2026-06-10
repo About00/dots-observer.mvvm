@@ -37,6 +37,26 @@ namespace DotsObserver.MVVM
             _scopes.Add(scope);
             return scope;
         }
+        
+        public PresentationEntityScope<T> Watch<T>(
+            EntityQuery customQuery,
+            ComponentChangedHandler<T>   onChange    = null,
+            ComponentCreatedHandler<T>   onCreated   = null,
+            ComponentDestroyedHandler<T> onDestroyed = null,
+            ComponentEnabledHandler<T>   onEnabled   = null,
+            ComponentDisabledHandler<T>  onDisabled  = null,
+            Entity watchedEntity = default)
+            where T : unmanaged, IComponentData
+        {
+            var scope = PresentationEntityScope<T>.Create(_world, customQuery, _config, watchedEntity);
+            if (onCreated   != null) scope.OnCreated   += onCreated;
+            if (onChange    != null) scope.OnChanged   += onChange;
+            if (onDestroyed != null) scope.OnDestroyed += onDestroyed;
+            if (onEnabled   != null) scope.OnEnabled   += onEnabled;
+            if (onDisabled  != null) scope.OnDisabled  += onDisabled;
+            _scopes.Add(scope);
+            return scope;
+        }
 
         public PresentationEntityScope<T> WatchAll<T>(
             ComponentChangedHandler<T> onChange = null,

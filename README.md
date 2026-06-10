@@ -2,16 +2,17 @@
 
 [Russian version](README.ru.md)
 
-## Contents
+## Table of Contents
 
-- [From the author](#from-the-author)
-- [What is this](#what-is-this)
-- [Installation and requirements](#installation-and-requirements)
+- [From the Author](#from-the-author)
+- [What Is This](#what-is-this)
+- [Installation and Requirements](#installation-and-requirements)
   - [Scripting Define Symbols](#scripting-define-symbols)
   - [Links](#links)
-- [Quick start](#quick-start)
+- [Quick Start](#quick-start)
 - [Architecture](#architecture)
-  - [MVVM data flow](#mvvm-data-flow)
+  - [MVVM Data Flow](#mvvm-data-flow)
+  - [Batch Architecture](#batch-architecture)
   - [ObserverPresentationSystem](#observerpresentationsystem)
 - [API](#api)
   - [DotsViewModel](#dotsviewmodel)
@@ -25,46 +26,50 @@
 
 ---
 
-## From the author
+## From the Author
 
-The **DotsObserver.MVVM** library and this documentation were entirely generated with AI.
-The project has undergone comprehensive testing: together with the **DotsObserver** package, a total of **161 unit tests** (NUnit + Unity Test Framework) have been implemented and passed, covering the core, MVVM layer, and integration scenarios.
+The **DotsObserver.MVVM** library and this documentation were fully generated using AI.  
+The project has undergone comprehensive testing: together with the **DotsObserver** package, **199 unit tests** (NUnit + Unity Test Framework) have been implemented and successfully passed, covering the core, the MVVM layer, and integration scenarios.
 
 ---
 
-## What is this
+## What Is This
 
-**DotsObserver.MVVM** is an MVVM wrapper over `DotsObserver` that provides infrastructure for binding the ECS world to the Unity UI layer via the Model-View-ViewModel pattern.
+**DotsObserver.MVVM** is an MVVM wrapper around `DotsObserver`, providing infrastructure for binding an ECS world to Unity's UI layer via the Model-View-ViewModel pattern.
 
 Key features:
-- **`DotsViewModel`** — base ViewModel class with automatic `INotifyPropertyChanged`.
-- **`ComponentProperty<T>`** — reactive property that syncs with an ECS component.
+- **`DotsViewModel`** — base ViewModel class with automatic `INotifyPropertyChanged` (via a `ViewModel` base that caches `PropertyChangedEventArgs`).
+- **`ComponentProperty<T>`** — a reactive property that synchronizes with an ECS component.
 - **`DotsBinding`** — two-way binding of arbitrary component fields to C# properties.
-- **`PresentationEntityScope`** / **`PresentationBufferScope`** — managed wrappers with C# events, working through `SystemBase` and `ObserverPresentationSystem`.
-- **Automatic flush** — a single `SystemBase` in `PresentationSystemGroup` synchronizes all scopes without manual calls.
+- **Batch architecture**: all scopes of the same component type are processed by a single parallel Job via `BatchRegistry`.
+- **`PresentationEntityScope`** / **`PresentationBufferScope`** — managed wrappers with C# events. In `BurstJob` mode they are automatically grouped into a batch; in `MainThread` mode they act as fallback scopes.
+- **Wildcard mode**: `CreateWildcard` to observe all entities that have a given component.
+- **Custom `EntityQuery`**: pass your own filtered query when creating a scope.
+- **Enable/Disable** scopes and groups.
+- **Automatic flush** — `ObserverPresentationSystem` in `PresentationSystemGroup` synchronizes all scopes without any manual calls.
 
 ---
 
-## Installation and requirements
+## Installation and Requirements
 
 - **Unity**: 2022.3 LTS or newer.
 - **Entities**: 1.0.x (DOTS / Unity ECS).
-- **Dependency**: `DotsObserver` (core) package.
+- **Dependency**: the `DotsObserver` package (core).
 
 ### Scripting Define Symbols
 
 | Symbol | Description |
 |--------|-------------|
-| `DOTS_OBSERVER_MANUAL_FLUSH` | Disables automatic `UpdateAndFlush` in `ObserverPresentationSystem`. Scopes must be updated manually via `Update()` + `Flush()`. |
+| `DOTS_OBSERVER_MANUAL_FLUSH` | Disables the automatic `UpdateAndFlush` in `ObserverPresentationSystem`. Scopes must be updated manually via `Update()` + `Flush()`. |
 
 ### Links
 
-- **[DotsObserver](https://github.com/About00/dots-observer)** — core library: `EntityObserver`, `BufferObserver`, `EntityScope`, and low-level API.
-- **[DotsObserver.Tests](https://github.com/About00/dots-observer.tests)** — a set of unit tests for the **DotsObserver** and **DotsObserver.MVVM** libraries.
+- **[DotsObserver](https://github.com/About00/dots-observer)** — the library core: `EntityObserver`, `BufferObserver`, `EntityScope`, and the low-level API.
+- **[DotsObserver.Tests](https://github.com/About00/dots-observer.tests)** — unit test suite for the **DotsObserver** and **DotsObserver.MVVM** libraries.
 
 ---
 
-## Quick start
+## Quick Start
 
 ```csharp
 using DotsObserver.MVVM;
@@ -77,12 +82,12 @@ public class HealthViewModel : DotsViewModel
 
     protected override void OnInitialize()
     {
-        var entity = /* get Entity from ECS */;
+        var entity = /* obtain Entity from ECS */;
         Health = CreateProperty<Health>(entity, nameof(Health));
     }
 }
 
-// === Usage in View ===
+// === Usage in the View ===
 public class HealthView : MonoBehaviour
 {
     [SerializeField] private TextMeshProUGUI _text;
@@ -113,11 +118,18 @@ public struct Health : IComponentData
 }
 ```
 
+| Usage Scenario                                                                             | Complete calls per frame | Note                                                                                                                                                                                                        |
+| ------------------------------------------------------------------------------------------ | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **MVVM via `ObserverPresentationSystem`** (recommended)                                    | **1** (centralized)      | All batch jobs are merged into one `JobHandle` and completed with a single `Complete()` in `OnUpdate`. Fallback scopes make additional calls, but on an already-completed `Dependency` (practically no-op). |
+| **`EntityScope<T>.UpdateAndFlush()`** or **`BufferScope<T>.UpdateAndFlush()`** (ISystem)   | **2 × N**                | `Update()` calls `Complete()` before clearing the queue; `Flush()` calls a second `Complete()` before reading events. N is the number of scopes.                                                           |
+| **`EntityObserver<T>.Update()`** / **`BufferObserver<T>.Update()`** (low-level)            | **1 × N**                | One `Complete()` per observer at the start of `Update()`.                                                                                                                                                   |
+| **`EntityObserver<T>.UpdateAndFlush()`**                                                   | **2 × N**                | Same as scopes: one in `Update()`, a second before `FlushEvents()`.                                                                                                                                         |
+
 ---
 
 ## Architecture
 
-### MVVM data flow
+### MVVM Data Flow
 
 ```mermaid
 flowchart TB
@@ -127,6 +139,7 @@ flowchart TB
 
     subgraph MVVM ["DotsObserver.MVVM"]
         PS[ObserverPresentationSystem]
+        BR[BatchRegistry]
         PES[PresentationEntityScope<Health>]
         VM[DotsViewModel]
         CP[ComponentProperty<Health>]
@@ -138,7 +151,8 @@ flowchart TB
     end
 
     E -->|SystemBase.Update| PS
-    PS -->|UpdateAndFlush| PES
+    PS -->|ScheduleUpdate batch| BR
+    BR -->|IJobChunk parallel| PES
     PES -->|OnChanged| CP
     CP -->|RaisePropertyChanged| VM
     VM -->|INotifyPropertyChanged| V
@@ -147,19 +161,51 @@ flowchart TB
     BD -->|EntityManager.SetComponentData| E
 ```
 
+### Batch Architecture
+
+All `PresentationEntityScope<T>` instances of the same type `T` are grouped in `BatchRegistry` and processed by a single parallel `IJobChunk` in one pass over the chunks. This significantly reduces overhead when many scopes of the same type exist.
+
+```mermaid
+flowchart LR
+    subgraph Batch["BatchRegistry (per type T)"]
+        W[Wildcard scopes] -->|BatchWildcardParallelJob| JH1[JobHandle]
+        S[Specific entity scopes] -->|BatchSpecificJob| JH2[JobHandle]
+    end
+
+    subgraph Fallback["Fallback (MainThread / custom query)"]
+        F[IPresentationEntityScope] -->|ScheduleUpdate| JH3[JobHandle]
+    end
+
+    JH1 --> C[CombineDependencies]
+    JH2 --> C
+    JH3 --> C
+    C --> FL[Flush all]
+
+    style Batch fill:#1e2e28,stroke:#000,stroke-width:2px
+    style Fallback fill:#2e232e,stroke:#333,stroke-width:2px
+```
+
+A scope is automatically added to the batch when `ExecutionMode = BurstJob`. With `ExecutionMode = MainThread` or a custom `EntityQuery`, the scope is registered as a fallback and updated sequentially.
+
 ### ObserverPresentationSystem
 
 ```mermaid
 flowchart LR
     A[PresentationSystemGroup] -->|OnUpdate| B[ObserverPresentationSystem]
-    B -->|foreach| C[PresentationEntityScope<T>]
-    B -->|foreach| D[PresentationBufferScope<T>]
-    C -->|UpdateAndFlush| E[EntityObserver<T>]
-    D -->|UpdateAndFlush| F[BufferObserver<T>]
+    B -->|foreach component batch| C[IBatchManager<T>]
+    B -->|foreach buffer batch| D[ObserverBufferBatchManager<T>]
+    B -->|foreach fallback scope| E[IPresentationEntityScope]
+    C -->|ScheduleUpdate| F[IJobChunk parallel]
+    D -->|ScheduleUpdate| G[IJobChunk]
+    E -->|ScheduleUpdate| H[sequential]
+    F --> I[CombineDependencies → Complete]
+    G --> I
+    H --> I
+    I --> J[Flush all]
 
-    style B fill:#7FFFD4,stroke:#000,stroke-width:2px
-    style C fill:#f9f,stroke:#333,stroke-width:2px
-    style D fill:#f9f,stroke:#333,stroke-width:2px
+    style B fill:#1e2e28,stroke:#000,stroke-width:2px
+    style C fill:#2e232e,stroke:#333,stroke-width:2px
+    style D fill:#2e232e,stroke:#333,stroke-width:2px
 ```
 
 ---
@@ -168,31 +214,31 @@ flowchart LR
 
 ### DotsViewModel
 
-Base class for all ViewModels working with ECS.
+Base class for all ViewModels that work with ECS. Inherits from `ViewModel` (implements `INotifyPropertyChanged` with `PropertyChangedEventArgs` caching).
 
 | Method | Description |
 |--------|-------------|
-| `Initialize(World)` | Binds to an ECS world. Only once. |
-| `Watch<T>(Entity)` | Creates `PresentationEntityScope<T>` for arbitrary logic. |
-| `CreateProperty<T>(Entity, string)` | Creates `ComponentProperty<T>` with auto-update. |
+| `Initialize(World)` | Bind to the ECS world. Called once. |
+| `Watch<T>(Entity)` | Creates a `PresentationEntityScope<T>` for arbitrary logic. |
+| `CreateProperty<T>(Entity, string)` | Creates a `ComponentProperty<T>` with auto-update. |
 | `BindProperty<T, TProp>(...)` | Two-way binding of a field to a C# property. |
-| `RaisePropertyChanged(string)` | Forced `PropertyChanged` invocation. |
+| `RaisePropertyChanged(string)` | Manually fires `PropertyChanged`. |
 | `Dispose()` | Releases all scopes and bindings. |
 
 ### ComponentProperty&lt;T&gt;
 
-Reactive wrapper over a component.
+Reactive wrapper around a component. Uses `UnsafeUtility.MemCmp` for fast, GC-free comparison.
 
 ```csharp
 var prop = new ComponentProperty<Health>(this, entity, "Health", world);
-// prop.Value — current value
-// prop.ValueRef — ref readonly access
-// Automatically raises PropertyChanged when changed in ECS
+// prop.Value     — current value (T)
+// prop.ValueRef  — ref readonly access (no copy)
+// Automatically fires PropertyChanged when the ECS component changes
 ```
 
 ### DotsBinding
 
-Two-way binding without inheriting from `DotsViewModel`.
+Two-way binding without requiring inheritance from `DotsViewModel`.
 
 ```csharp
 IDisposable binding = DotsBinding.Bind<Health, int>(
@@ -203,40 +249,99 @@ IDisposable binding = DotsBinding.Bind<Health, int>(
     propertyName: "HP",
     selector: h => h.Value,
     onPropertyChanged: RaisePropertyChanged,
-    comparer: EqualityComparer<int>.Default);
+    comparer: EqualityComparer<int>.Default); // optional
 binding.Dispose(); // unbind
 ```
 
 ### PresentationEntityScope and PresentationBufferScope
 
-Managed wrappers, analogous to `EntityScope` / `BufferScope` from Core, but working through `SystemBase` and `ObserverPresentationSystem`.
+Managed wrappers with C# events. In `BurstJob` mode they participate in batch processing; in `MainThread` mode or with a custom query they act as fallback.
 
 ```csharp
+// Specific entity
 var scope = PresentationEntityScope<Health>.Create(World, entity, config);
-scope.OnCreated += (e, v) => { };
-scope.OnChanged += (e, p, c) => { };
+
+// Wildcard: all entities with the component
+var scope = PresentationEntityScope<Health>.CreateWildcard(World, config);
+
+// With a custom EntityQuery (always fallback)
+var scope = PresentationEntityScope<Health>.Create(World, customQuery, config, entity);
+
+scope.OnCreated   += (e, v) => { };
+scope.OnChanged   += (e, p, c) => { };
 scope.OnDestroyed += (e, l) => { };
+scope.OnEnabled   += (e, v) => { };
+scope.OnDisabled  += (e, l) => { };
+
+scope.Enable();   // resume observation
+scope.Disable();  // pause without destroying
+scope.Dispose();
+```
+
+Buffers work analogously:
+
+```csharp
+var bScope = PresentationBufferScope<InventoryItem>.Create(World, entity, config);
+var bWild  = PresentationBufferScope<InventoryItem>.CreateWildcard(World, config);
+bScope.OnBufferCreated   += e => { };
+bScope.OnBufferChanged   += e => { };
+bScope.OnBufferDestroyed += e => { };
 ```
 
 ### PresentationEntityScopeBuilder and PresentationEntityScopeGroup
 
+The builder supports inline event subscription directly when creating a scope:
+
 ```csharp
 using var builder = new PresentationEntityScopeBuilder(World, config);
-builder.Watch<Health>(entity, onChange: (e, p, c) => { });
-builder.WatchBuffer<InventoryItem>(entity, onChanged: e => { });
+
+// Specific entity with inline callbacks
+builder.Watch<Health>(entity,
+    onChange:    (e, p, c) => Debug.Log($"HP changed: {c.Value}"),
+    onCreated:   (e, v)    => Debug.Log("Spawned"),
+    onDestroyed: (e, l)    => Debug.Log("Dead"),
+    onEnabled:   (e, v)    => Debug.Log("Enabled"),
+    onDisabled:  (e, l)    => Debug.Log("Disabled"));
+
+// Wildcard: all entities with the component
+builder.WatchAll<Mana>(
+    onChange: (e, p, c) => { });
+
+// With a custom EntityQuery
+builder.Watch<Health>(customQuery,
+    onChange: (e, p, c) => { },
+    watchedEntity: specificEntity);
+
+// Buffer
+builder.WatchBuffer<InventoryItem>(entity,
+    onChanged: e => { });
+
 var group = builder.Build(); // PresentationEntityScopeGroup
+
+// Group management
+group.EnableAll();
+group.DisableAll();
 group.Dispose();
 ```
 
+> **Note**: `PresentationEntityScopeGroup` is a container for disposal. Updating and flushing all scopes happens automatically in `ObserverPresentationSystem` — no manual calls needed.
+
 ### ObserverPresentationSystem
 
-A single `SystemBase` in `PresentationSystemGroup` through which all MVVM scopes are synchronized with ECS.
+The only `SystemBase` in `PresentationSystemGroup`. Automatically processes all batches and fallback scopes every frame.
 
 ```csharp
-// Get or create
+// Get or create (usually no need to call manually)
 var sys = ObserverPresentationSystem.GetOrCreate(world);
-// Automatically called in PresentationSystemGroup
+// Called automatically in PresentationSystemGroup
 ```
+
+Per-frame processing order:
+1. Schedule jobs for all component batches (`BatchRegistry`).
+2. Schedule jobs for all buffer batches.
+3. Schedule jobs for fallback scopes (MainThread / custom query).
+4. `CombineDependencies` → `Complete()`.
+5. Flush all batches and fallback scopes on the main thread.
 
 ### API Cheatsheet
 
@@ -248,33 +353,58 @@ public class MyVM : DotsViewModel
     protected override void OnInitialize()
     {
         Health = CreateProperty<Health>(entity, nameof(Health));
+
+        // Arbitrary scope
+        var scope = Watch<Mana>(entity);
+        scope.OnChanged += (e, p, c) => { };
+
+        // Two-way binding
+        BindProperty<Armor, int>(entity,
+            getter:   () => _armor,
+            setter:   v  => _armor = v,
+            name:     "Armor",
+            selector: a  => a.Value);
     }
 }
 
-// === DotsBinding ===
+// === DotsBinding (without ViewModel) ===
 var binding = DotsBinding.Bind<Health, int>(
     entity, World,
     () => hp, v => hp = v,
     "HP", h => h.Value,
     NotifyPropertyChanged);
+binding.Dispose();
 
 // === PresentationEntityScope ===
 var scope = PresentationEntityScope<Health>.Create(World, entity, config);
 scope.OnChanged += (e, p, c) => { };
+scope.Enable();
+scope.Disable();
+scope.Dispose();
+
+// === PresentationEntityScope wildcard ===
+var wild = PresentationEntityScope<Health>.CreateWildcard(World, config);
+
+// === PresentationEntityScope with custom query (fallback) ===
+var custom = PresentationEntityScope<Health>.Create(World, myQuery, config);
 
 // === Builder ===
 using var builder = new PresentationEntityScopeBuilder(World, ObserverConfig.Default);
-builder.Watch<Health>(entity);
-builder.WatchBuffer<InventoryItem>(entity);
+builder.Watch<Health>(entity, onChange: (e, p, c) => { });
+builder.WatchAll<Mana>(onCreated: (e, v) => { });
+builder.WatchBuffer<InventoryItem>(entity, onChanged: e => { });
 var group = builder.Build();
+group.EnableAll();
+group.DisableAll();
+group.Dispose();
 
 // === PresentationSystem ===
 var sys = ObserverPresentationSystem.GetOrCreate(World);
-// sys.Update() is called automatically in PresentationSystemGroup
+// sys.OnUpdate() is called automatically in PresentationSystemGroup
 ```
 
 ---
 
 ## License
 
-MIT License. See `LICENSE` file for details.
+MIT License. See the `LICENSE` file for details.

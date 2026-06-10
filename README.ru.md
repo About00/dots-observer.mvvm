@@ -12,6 +12,7 @@
 - [Быстрый старт](#быстрый-старт)
 - [Архитектура](#архитектура)
   - [MVVM-поток данных](#mvvm-поток-данных)
+  - [Батчевая архитектура](#батчевая-архитектура)
   - [ObserverPresentationSystem](#observerpresentationsystem)
 - [API](#api)
   - [DotsViewModel](#dotsviewmodel)
@@ -28,7 +29,7 @@
 ## От автора
 
 Библиотека **DotsObserver.MVVM** и данная документация полностью сгенерированы с помощью ИИ.  
-Проект прошёл комплексное тестирование: суммарно с пакетом **DotsObserver** реализовано и успешно пройдено **161 unit-тест** (NUnit + Unity Test Framework), покрывающий ядро, MVVM-слой и интеграционные сценарии.
+Проект прошёл комплексное тестирование: суммарно с пакетом **DotsObserver** реализовано и успешно пройдено **199 unit-тестов** (NUnit + Unity Test Framework), покрывающий ядро, MVVM-слой и интеграционные сценарии.
 
 ---
 
@@ -37,11 +38,15 @@
 **DotsObserver.MVVM** — MVVM-обёртка над `DotsObserver`, предоставляющая инфраструктуру для связывания ECS-мира с UI-слоем Unity через паттерн Model-View-ViewModel.
 
 Основные возможности:
-- **`DotsViewModel`** — базовый класс ViewModel с автоматическим `INotifyPropertyChanged`.
+- **`DotsViewModel`** — базовый класс ViewModel с автоматическим `INotifyPropertyChanged` (через `ViewModel`-базу с кэшированием `PropertyChangedEventArgs`).
 - **`ComponentProperty<T>`** — реактивное свойство, синхронизирующееся с ECS-компонентом.
 - **`DotsBinding`** — двусторонняя привязка произвольных полей компонента к C#-свойствам.
-- **`PresentationEntityScope`** / **`PresentationBufferScope`** — managed обёртки с C#-событиями, работающие через `SystemBase` и `ObserverPresentationSystem`.
-- **Автоматический flush** — единственная `SystemBase` в `PresentationSystemGroup` синхронизирует все scope'ы без ручного вызова.
+- **Батчевая архитектура**: все scope'ы одного типа компонента обрабатываются единым параллельным Job'ом через `BatchRegistry`.
+- **`PresentationEntityScope`** / **`PresentationBufferScope`** — managed обёртки с C#-событиями. В режиме `BurstJob` автоматически группируются в batch; в режиме `MainThread` работают как fallback-scope'ы.
+- **Wildcard-режим**: `CreateWildcard` для наблюдения за всеми entity с данным компонентом.
+- **Кастомный `EntityQuery`**: передать собственный фильтрованный запрос при создании scope'а.
+- **Enable/Disable** scope'ов и групп.
+- **Автоматический flush** — `ObserverPresentationSystem` в `PresentationSystemGroup` синхронизирует все scope'ы без ручного вызова.
 
 ---
 
@@ -113,6 +118,13 @@ public struct Health : IComponentData
 }
 ```
 
+| Сценарий использования                                                                    | Complete за кадр        | Примечание                                                                                                                                                                                           |
+| ----------------------------------------------------------------------------------------- | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **MVVM через `ObserverPresentationSystem`** (рекомендуемый)                               | **1** (централизованно) | Все batch-джобы объединяются в один `JobHandle` и завершаются единым `Complete()` в `OnUpdate`. Fallback-скопы делают дополнительные вызовы, но на уже завершённую `Dependency` (практически no-op). |
+| **`EntityScope<T>.UpdateAndFlush()`** или **`BufferScope<T>.UpdateAndFlush()`** (ISystem) | **2 × N**               | `Update()` делает `Complete()` перед очисткой очереди, `Flush()` делает второй `Complete()` перед чтением событий. N — количество scope'ов.                                                          |
+| **`EntityObserver<T>.Update()`** / **`BufferObserver<T>.Update()`** (низкоуровневый)      | **1 × N**               | Один `Complete()` на каждый observer в начале `Update()`.                                                                                                                                            |
+| **`EntityObserver<T>.UpdateAndFlush()`**                                                  | **2 × N**               | Как и у scope'ов: один в `Update()`, второй перед `FlushEvents()`.  
+
 ---
 
 ## Архитектура
@@ -127,6 +139,7 @@ flowchart TB
 
     subgraph MVVM ["DotsObserver.MVVM"]
         PS[ObserverPresentationSystem]
+        BR[BatchRegistry]
         PES[PresentationEntityScope<Health>]
         VM[DotsViewModel]
         CP[ComponentProperty<Health>]
@@ -138,7 +151,8 @@ flowchart TB
     end
 
     E -->|SystemBase.Update| PS
-    PS -->|UpdateAndFlush| PES
+    PS -->|ScheduleUpdate batch| BR
+    BR -->|IJobChunk parallel| PES
     PES -->|OnChanged| CP
     CP -->|RaisePropertyChanged| VM
     VM -->|INotifyPropertyChanged| V
@@ -147,19 +161,51 @@ flowchart TB
     BD -->|EntityManager.SetComponentData| E
 ```
 
+### Батчевая архитектура
+
+Все `PresentationEntityScope<T>` одного типа `T` группируются в `BatchRegistry` и обрабатываются единым параллельным `IJobChunk` за один проход по чанкам. Это значительно снижает overhead при большом количестве scope'ов одного типа.
+
+```mermaid
+flowchart LR
+    subgraph Batch["BatchRegistry (per type T)"]
+        W[Wildcard scopes] -->|BatchWildcardParallelJob| JH1[JobHandle]
+        S[Specific entity scopes] -->|BatchSpecificJob| JH2[JobHandle]
+    end
+
+    subgraph Fallback["Fallback (MainThread / custom query)"]
+        F[IPresentationEntityScope] -->|ScheduleUpdate| JH3[JobHandle]
+    end
+
+    JH1 --> C[CombineDependencies]
+    JH2 --> C
+    JH3 --> C
+    C --> FL[Flush all]
+
+    style Batch fill:#1e2e28,stroke:#000,stroke-width:2px
+    style Fallback fill:#2e232e,stroke:#333,stroke-width:2px
+```
+
+Scope автоматически попадает в batch при `ExecutionMode = BurstJob`. При `ExecutionMode = MainThread` или кастомном `EntityQuery` scope регистрируется как fallback и обновляется последовательно.
+
 ### ObserverPresentationSystem
 
 ```mermaid
 flowchart LR
     A[PresentationSystemGroup] -->|OnUpdate| B[ObserverPresentationSystem]
-    B -->|foreach| C[PresentationEntityScope<T>]
-    B -->|foreach| D[PresentationBufferScope<T>]
-    C -->|UpdateAndFlush| E[EntityObserver<T>]
-    D -->|UpdateAndFlush| F[BufferObserver<T>]
+    B -->|foreach component batch| C[IBatchManager<T>]
+    B -->|foreach buffer batch| D[ObserverBufferBatchManager<T>]
+    B -->|foreach fallback scope| E[IPresentationEntityScope]
+    C -->|ScheduleUpdate| F[IJobChunk parallel]
+    D -->|ScheduleUpdate| G[IJobChunk]
+    E -->|ScheduleUpdate| H[sequential]
+    F --> I[CombineDependencies → Complete]
+    G --> I
+    H --> I
+    I --> J[Flush all]
 
-    style B fill:#7FFFD4,stroke:#000,stroke-width:2px
-    style C fill:#f9f,stroke:#333,stroke-width:2px
-    style D fill:#f9f,stroke:#333,stroke-width:2px
+    style B fill:#1e2e28,stroke:#000,stroke-width:2px
+    style C fill:#2e232e,stroke:#333,stroke-width:2px
+    style D fill:#2e232e,stroke:#333,stroke-width:2px
 ```
 
 ---
@@ -168,7 +214,7 @@ flowchart LR
 
 ### DotsViewModel
 
-Базовый класс для всех ViewModel'ов, работающих с ECS.
+Базовый класс для всех ViewModel'ов, работающих с ECS. Наследует `ViewModel` (реализует `INotifyPropertyChanged` с кэшированием `PropertyChangedEventArgs`).
 
 | Метод | Описание |
 |-------|----------|
@@ -181,12 +227,12 @@ flowchart LR
 
 ### ComponentProperty&lt;T&gt;
 
-Реактивная обёртка над компонентом.
+Реактивная обёртка над компонентом. Использует `UnsafeUtility.MemCmp` для быстрого сравнения без GC.
 
 ```csharp
 var prop = new ComponentProperty<Health>(this, entity, "Health", world);
-// prop.Value — текущее значение
-// prop.ValueRef — ref readonly доступ
+// prop.Value     — текущее значение (T)
+// prop.ValueRef  — ref readonly доступ (без копии)
 // Автоматически вызывает PropertyChanged при изменении в ECS
 ```
 
@@ -203,40 +249,99 @@ IDisposable binding = DotsBinding.Bind<Health, int>(
     propertyName: "HP",
     selector: h => h.Value,
     onPropertyChanged: RaisePropertyChanged,
-    comparer: EqualityComparer<int>.Default);
+    comparer: EqualityComparer<int>.Default); // необязателен
 binding.Dispose(); // отвязка
 ```
 
 ### PresentationEntityScope и PresentationBufferScope
 
-Managed обёртки, аналогичные `EntityScope` / `BufferScope` из Core, но работающие через `SystemBase` и `ObserverPresentationSystem`.
+Managed обёртки с C#-событиями. В режиме `BurstJob` участвуют в батчевой обработке; в режиме `MainThread` или с кастомным запросом — работают как fallback.
 
 ```csharp
+// Конкретная entity
 var scope = PresentationEntityScope<Health>.Create(World, entity, config);
-scope.OnCreated += (e, v) => { };
-scope.OnChanged += (e, p, c) => { };
+
+// Wildcard: все entity с компонентом
+var scope = PresentationEntityScope<Health>.CreateWildcard(World, config);
+
+// С кастомным EntityQuery (всегда fallback)
+var scope = PresentationEntityScope<Health>.Create(World, customQuery, config, entity);
+
+scope.OnCreated  += (e, v) => { };
+scope.OnChanged  += (e, p, c) => { };
 scope.OnDestroyed += (e, l) => { };
+scope.OnEnabled  += (e, v) => { };
+scope.OnDisabled += (e, l) => { };
+
+scope.Enable();   // возобновить наблюдение
+scope.Disable();  // приостановить без уничтожения
+scope.Dispose();
+```
+
+Для буферов аналогично:
+
+```csharp
+var bScope = PresentationBufferScope<InventoryItem>.Create(World, entity, config);
+var bWild  = PresentationBufferScope<InventoryItem>.CreateWildcard(World, config);
+bScope.OnBufferCreated   += e => { };
+bScope.OnBufferChanged   += e => { };
+bScope.OnBufferDestroyed += e => { };
 ```
 
 ### PresentationEntityScopeBuilder и PresentationEntityScopeGroup
 
+Builder поддерживает inline-подписку на события прямо при создании scope'а:
+
 ```csharp
 using var builder = new PresentationEntityScopeBuilder(World, config);
-builder.Watch<Health>(entity, onChange: (e, p, c) => { });
-builder.WatchBuffer<InventoryItem>(entity, onChanged: e => { });
+
+// Конкретная entity с inline-callback'ами
+builder.Watch<Health>(entity,
+    onChange:    (e, p, c) => Debug.Log($"HP changed: {c.Value}"),
+    onCreated:   (e, v)    => Debug.Log("Spawned"),
+    onDestroyed: (e, l)    => Debug.Log("Dead"),
+    onEnabled:   (e, v)    => Debug.Log("Enabled"),
+    onDisabled:  (e, l)    => Debug.Log("Disabled"));
+
+// Wildcard: все entity с компонентом
+builder.WatchAll<Mana>(
+    onChange: (e, p, c) => { });
+
+// С кастомным EntityQuery
+builder.Watch<Health>(customQuery,
+    onChange: (e, p, c) => { },
+    watchedEntity: specificEntity);
+
+// Буфер
+builder.WatchBuffer<InventoryItem>(entity,
+    onChanged: e => { });
+
 var group = builder.Build(); // PresentationEntityScopeGroup
+
+// Управление группой
+group.EnableAll();
+group.DisableAll();
 group.Dispose();
 ```
 
+> **Примечание**: `PresentationEntityScopeGroup` является контейнером для Dispose. Обновление и flush всех scope'ов происходит автоматически в `ObserverPresentationSystem` — вручную вызывать не нужно.
+
 ### ObserverPresentationSystem
 
-Единственная `SystemBase` в `PresentationSystemGroup`, через которую все MVVM scope'ы синхронизируются с ECS.
+Единственная `SystemBase` в `PresentationSystemGroup`. Автоматически обрабатывает все батчи и fallback-scope'ы каждый кадр.
 
 ```csharp
-// Получение или создание
+// Получение или создание (обычно не нужно вызывать вручную)
 var sys = ObserverPresentationSystem.GetOrCreate(world);
-// Автоматически вызывается в PresentationSystemGroup
+// Вызывается автоматически в PresentationSystemGroup
 ```
+
+Порядок обработки за кадр:
+1. Планирование Job'ов для всех component batch'ей (`BatchRegistry`).
+2. Планирование Job'ов для всех buffer batch'ей.
+3. Планирование Job'ов для fallback-scope'ов (MainThread / custom query).
+4. `CombineDependencies` → `Complete()`.
+5. Flush всех batch'ей и fallback-scope'ов на main thread.
 
 ### API Cheatsheet
 
@@ -248,29 +353,54 @@ public class MyVM : DotsViewModel
     protected override void OnInitialize()
     {
         Health = CreateProperty<Health>(entity, nameof(Health));
+
+        // Произвольный scope
+        var scope = Watch<Mana>(entity);
+        scope.OnChanged += (e, p, c) => { };
+
+        // Двусторонний биндинг
+        BindProperty<Armor, int>(entity,
+            getter:   () => _armor,
+            setter:   v  => _armor = v,
+            name:     "Armor",
+            selector: a  => a.Value);
     }
 }
 
-// === DotsBinding ===
+// === DotsBinding (без ViewModel) ===
 var binding = DotsBinding.Bind<Health, int>(
     entity, World,
     () => hp, v => hp = v,
     "HP", h => h.Value,
     NotifyPropertyChanged);
+binding.Dispose();
 
 // === PresentationEntityScope ===
 var scope = PresentationEntityScope<Health>.Create(World, entity, config);
 scope.OnChanged += (e, p, c) => { };
+scope.Enable();
+scope.Disable();
+scope.Dispose();
+
+// === PresentationEntityScope wildcard ===
+var wild = PresentationEntityScope<Health>.CreateWildcard(World, config);
+
+// === PresentationEntityScope c custom query (fallback) ===
+var custom = PresentationEntityScope<Health>.Create(World, myQuery, config);
 
 // === Builder ===
 using var builder = new PresentationEntityScopeBuilder(World, ObserverConfig.Default);
-builder.Watch<Health>(entity);
-builder.WatchBuffer<InventoryItem>(entity);
+builder.Watch<Health>(entity, onChange: (e, p, c) => { });
+builder.WatchAll<Mana>(onCreated: (e, v) => { });
+builder.WatchBuffer<InventoryItem>(entity, onChanged: e => { });
 var group = builder.Build();
+group.EnableAll();
+group.DisableAll();
+group.Dispose();
 
 // === PresentationSystem ===
 var sys = ObserverPresentationSystem.GetOrCreate(World);
-// sys.Update() вызывается автоматически в PresentationSystemGroup
+// sys.OnUpdate() вызывается автоматически в PresentationSystemGroup
 ```
 
 ---
